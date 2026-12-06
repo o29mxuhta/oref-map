@@ -2,47 +2,47 @@
 
 ## Overview
 
-A static single-page web app showing live Pikud HaOref (Home Front Command) alerts as colored area polygons on a map of Israel. No build step — all JS/CSS is inline in `web/index.html`. Static assets deployed on Cloudflare Pages; API proxy uses a two-tier architecture: Pages Functions handle TLV-routed users directly, non-TLV users are redirected to a placement-pinned Worker.
+A static single-page web app showing live Pikud HaOref (Home Front Command) alerts as colored area polygons on a map of Israel. No build step — all JS/CSS is inline in `web/index.html`. Static assets are deployed on Cloudflare Pages. All Oref traffic goes through a **relay** (`oref-relay/`) that runs on a residential Israeli connection and is exposed through a Cloudflare Tunnel, because Oref blocks datacenter and cloud IPs (see [Access to Oref](#access-to-oref-geo-blocking-and-cloudfront)).
 
 Note: the displayed visitor count comes from the Pages Function at `/api/analytics`,
 which queries Cloudflare analytics and returns aggregated visit counts for the last
-hour and last 24 hours. The client polls this endpoint once per minute.
+hour and last 24 hours. The client polls this endpoint every 30 seconds.
 
 ## Stack
 
 - **Map**: MapLibre GL JS + PMTiles (self-hosted Middle East extract on Cloudflare R2, Protomaps basemap with Hebrew labels)
 - **Polygons**: Pre-computed GeoJSON in `web/locations_polygons.json` loaded at startup into a MapLibre `alerts-source`
-- **API proxy (tier 1)**: Cloudflare Pages Functions (`functions/api/`) — serves TLV users directly, redirects others
-- **API proxy (tier 2)**: Cloudflare Worker (`worker/`) with placement `region = "azure:israelcentral"` — fallback for non-TLV users
+- **API entry point**: Cloudflare Pages Functions (`functions/api/`): 303-redirect every `/api/*` alert request to the relay
+- **Relay**: Node/Express (`oref-relay/index.js`) on a residential Israeli connection, behind a Cloudflare Tunnel; polls Oref and serves `/api2/*` from memory
 - **History storage**: Cloudflare R2 bucket (`oref-history`) with per-day JSONL files
-- **Ingestion**: Cloudflare Worker with cron trigger (`ingestion/`) — appends to R2 every 2 minutes with multi-attempt per 15-min window
+- **Ingestion**: Cloudflare Worker with cron trigger (`ingestion/`): fetches the relay's `/api2/alarms-history` and appends to R2 every 2 minutes, with multiple attempts per 15-min window
 - **No frameworks**: Vanilla JS, CSS
 
 ## Data Sources
 
 ### Live Alerts API
-- **Proxy**: `/api/alerts` → `https://www.oref.org.il/warningMessages/alert/Alerts.json`
-- **Poll interval**: 1 second
+- **Proxy**: `/api/alerts` → relay `/api2/alerts` → `https://www.oref.org.il/warningMessages/alert/Alerts.json`
+- **Poll interval**: 1 second (both the client and the relay)
 - **Shape**: `{"id", "cat", "title", "data": ["location", ...], "desc"}`
 - `data` is an **array** of location strings.
 - Returns a BOM-only (`\ufeff`) body when no alert is active.
 - Snapshot of what's active *right now* — short-lived alerts can be missed between polls.
 
 ### History API
-- **Proxy**: `/api/history` → `https://www.oref.org.il/warningMessages/alert/History/AlertsHistory.json`
-- **Poll interval**: 10 seconds
+- **Proxy**: `/api/history` → relay `/api2/history` → `https://www.oref.org.il/warningMessages/alert/History/AlertsHistory.json`
+- **Poll interval**: 10 seconds (both the client and the relay)
 - **Shape**: `[{"alertDate": "YYYY-MM-DD HH:MM:SS", "title", "data": "location", "category"}, ...]`
 - `data` is a **string** (single location), unlike the live API.
 - Returns ~1 hour of recent alerts (entries expire by age, not by count).
 - Reliable record of all alerts including all-clears. Used on page load to reconstruct initial state, and polled to catch all-clear events that would be missed in the live API. Also feeds into the timeline's `extendedHistory` to fill the R2 day-history lag.
 
 ### Extended History API
-- **URL**: `https://alerts-history.oref.org.il//Shared/Ajax/GetAlarmsHistory.aspx?lang=he&mode=1`
-- Returns up to ~3,000 entries covering ~1–2 hours.
-- **Shape**: `{"data": "location", "alertDate": "YYYY-MM-DDTHH:MM:SS", "category_desc": "title", "rid": number, ...}`
+- **Proxy**: relay `/api2/alarms-history` → `https://www.oref.org.il/api/v1/AlertHistory/heb?from=…&to=…&cities=`
+- The relay fetches the **last 60 minutes**, following the API's paging (200 per page). Ingestion needs about 26 minutes back (its window start, at its last retry), but the cutoff is set from the relay's clock, so the extra 30 minutes cover a late cron run; a list that starts after the window began would be marked done with entries missing. The busiest hour of the 2026 war had about 5,400 entries (28 pages); a safety cap of 50 pages makes the relay answer 502 rather than return a partial list. It converts each entry to the shape of the retired `GetAlarmsHistory.aspx`: `{"data", "alertDate": "YYYY-MM-DDTHH:MM:SS", "category", "category_desc", "rid"}`. Results are sorted newest first.
+- `alertDate` has **exact seconds** (the new API's `time` field). Entries ingested before 2026-11 have seconds rounded to `:00`, because the old API rounded to the nearest minute.
 - `rid` is a unique ID per entry — used for deduplication.
-- **Modes**: `mode=0` (all), `mode=1` (24h), `mode=2` (7d), `mode=3` (month). City filter: `city_0=<name>`. Date filtering params are broken — always returns latest entries regardless.
-- Not used by the client UI. The regular history API covers ~50-60 min, which fills the R2 lag for the timeline. The proxy endpoint (`/api/alarms-history`) is only used by the ingestion worker to populate R2.
+- Until late 2026 the source was `alerts-history.oref.org.il/Shared/Ajax/GetAlarmsHistory.aspx`, which no longer resolves. Details of both APIs are in [`oref-sources.md`](oref-sources.md).
+- Not used by the client UI. Only the ingestion worker calls it, to populate R2. The regular history API (~50-60 min coverage) fills the R2 lag for the timeline.
 
 ### Why Dual Polling?
 
@@ -50,48 +50,51 @@ The live API is a snapshot — all-clear alerts may only last a few seconds and 
 
 ### CORS
 
-The Oref APIs don't include `Access-Control-Allow-Origin`. Both the Pages Functions (`/api/*`) and the Worker (`/api2/*`) run on the same domain (`oref-map.org`), so no CORS headers are needed.
+`/api/*` on `oref-map.org` answers with a 303 to the relay's own hostname, so the browser's follow-up request is cross-origin. The relay sends `Access-Control-Allow-Origin` only for an allowlist: `https://oref-map.org` plus local dev origins (`DEFAULT_ALLOWED_ORIGINS` in `oref-relay/index.js`, overridable with the `CORS_ALLOWED_ORIGINS` env var). This is why the dev server must be browsed as `http://localhost:8788` (see `CLAUDE.md`).
 
-### Geo-blocking / Israeli IP requirement
+### Access to Oref: geo-blocking and CloudFront
 
-The Oref APIs geo-block non-Israeli IPs with **HTTP 403**. This was confirmed while building the `oref-logger` project: a Cloudflare Worker cron running from Zurich (`colo=ZRH`) got HTTP 403, while the same code triggered from Israel (`colo=TLV`) succeeded.
+**Current state (since late November 2026).** `www.oref.org.il` moved from Akamai to **AWS CloudFront**. CloudFront's WAF returns **403** to datacenter and cloud IPs **even inside Israel**: Cloudflare Pages Functions and placement-pinned Workers at colo TLV, and an Oracle Cloud VM in Jerusalem, were all verified blocked. Only residential connections get through. `/api/v1/*` and the static JSON files additionally require a full browser `User-Agent`, which the relay sends on every call. Details in [`oref-sources.md`](oref-sources.md#access-rules-as-of-2026-11-27).
 
-Previously, Pages Functions ran at the user's nearest Cloudflare edge. Users routed through non-Israeli edges (e.g., `FRA`, `ZRH`) got 403 errors because the proxy egressed from a non-Israeli IP.
+So no Cloudflare-hosted code can talk to Oref anymore, and every path goes through the relay:
 
-**Important**: Cloudflare Worker **cron triggers do not obey placement** — a cron-triggered worker always runs from a non-Israeli colo, regardless of `[placement]` configuration. Only fetch-triggered workers reliably run from the placed region.
+```text
+Browser ──/api/{alerts,history}──> Pages Function ──303──> relay (Cloudflare Tunnel) ──> www.oref.org.il
+Ingestion cron ──/api2/alarms-history──────────────────────> relay ──> www.oref.org.il/api/v1/AlertHistory
+```
 
-**Solution**: A two-tier proxy architecture:
+The relay is a **single point of failure**: if it or its connection goes down, the live map and ingestion stop, while `oref-map.org` itself keeps answering 200. The earliest warning is the ingestion worker's "missed window" Pushover alert.
 
-1. **Pages Functions (`/api/*`)**: Check `request.cf.colo`. If TLV, proxy directly to Oref (free, no Worker invocation). If not TLV, return 303 redirect to `/api2/*`.
-2. **Worker (`/api2/*`)**: Runs with placement `region = "azure:israelcentral"`, forcing execution at TLV regardless of the user's edge location.
+**Before late 2026 (Akamai era).** Oref blocked only non-Israeli IPs, so a Cloudflare Worker running in Israel was enough. The design then was a two-tier proxy: Pages Functions fetched Oref directly when `request.cf.colo` was TLV, and redirected everyone else to `/api2/*` Workers pinned to Israel with placement. That code still exists (`fetchOrefDirect` in `functions/api/_proxy.js`, reachable only with `?debugapi=oref-direct`, and `worker/`) but gets 403 now.
 
-The client detects the redirect via `resp.url` and permanently switches to `/api2/` for the rest of the session. This way the Worker only serves the small minority of non-TLV users.
+**Cloudflare Worker cron triggers do not obey placement**: a cron-triggered worker always runs from a non-Israeli colo, regardless of `[placement]`. This is why ingestion always had to go through a proxy.
 
-#### Placement investigation notes
+#### Placement investigation notes (Akamai era, historical)
 
-Several placement strategies were tested before finding a working solution:
+Several placement strategies were tested before finding one that worked:
 
 | Strategy | Result |
 |----------|--------|
 | Smart Placement (Pages) | Unreliable — sometimes ran locally at non-Israeli colos |
-| `hostname = "www.oref.org.il"` | Placed Worker in Seattle (SEA) — Oref uses Akamai CDN with anycast IPs, so the probe found a non-Israeli edge |
+| `hostname = "www.oref.org.il"` | Placed Worker in Seattle (SEA) — Oref used Akamai with anycast IPs, so the probe found a non-Israeli edge |
 | `region = "aws:il-central-1"` | Placed Worker at ZDM, not TLV — still got 403 |
 | `host = "<Israeli IP>:443"` | Worked from Israel but not consistently from other locations |
-| `region = "azure:israelcentral"` | Reliably places Worker at TLV — confirmed working from FRA, TLV, and other colos |
+| `region = "azure:israelcentral"` | Reliably placed Worker at TLV — confirmed working from FRA, TLV, and other colos |
 
-### Edge caching
+### Caching
 
-Both the Pages Functions and the Worker use the Cloudflare Cache API (`caches.default`) with `s-maxage=1` to cache Oref responses at each edge for 1 second. This reduces redundant fetches when many clients poll simultaneously. The browser cache uses `max-age=2` (matching the previous behavior).
+The relay polls `Alerts.json` every 1s and `AlertsHistory.json` every 10s and serves both from memory, so client load never reaches Oref. Extended history is fetched on demand and cached for 60s. Responses carry `Cache-Control: s-maxage=1, max-age=2`.
+
+**Failure behavior** (`/status` on the relay shows `updatedAt` for each cache):
+- `/api2/alarms-history` returns **502** when the upstream fetch fails. This lets the ingestion worker retry and, if every attempt in a window fails, send its Pushover alert. Before 2026-11 it returned the last cache (or `[]`) with 200, which hid a dead upstream for weeks.
+- `/api2/alerts` and `/api2/history` return **503** once their last successful poll is older than 15 s (alerts) or 60 s (history), and before the first one. The map then shows its connection-error status after a few failed polls, instead of a blocked relay looking like a quiet day. Until 2026-11 they kept serving the last cached body with 200. Each Oref request times out after 10 s, so a hung fetch can't stall a poll loop.
+- On every alert-check run (every 15 min), the ingestion worker reads the relay's `/status` and sends a Pushover alert ("oref-map relay: live data stale") if alerts or history weren't updated for over 2 minutes, or if `/status` can't be read.
 
 ### Unknown title detection
 
-The Pages Functions proxy (`functions/api/_proxy.js`) monitors all alert responses passing through the TLV path for unrecognized alert titles. When an unknown title is detected:
+`checkAndNotifyUnknownTitles` in `functions/api/_proxy.js` sends a Pushover notification (deduplicated for 1 hour via the Cache API) when a response contains an alert title that `isKnownTitle` doesn't recognize.
 
-1. Check a 1-hour dedup cache (via Cloudflare Cache API) to avoid repeat notifications
-2. Send a Pushover notification with the unknown title and API kind
-3. Notification failures are silently swallowed — must not affect proxy behavior
-
-This runs only on the TLV path since all Israeli traffic flows through it — the same titles are seen regardless of the user's colo.
+**It is effectively inactive**: it runs only inside `fetchOrefDirect`, the Pages Function's direct-fetch path, which no longer serves traffic (everything is redirected to the relay) and gets 403 from Oref. Its title list is also behind the client's `classifyTitle`.
 
 ## Alert Classification
 
@@ -99,18 +102,20 @@ Alerts are classified by **title text** only — category numbers are unreliable
 
 | State | Color | Title match |
 |-------|-------|-------------|
-| Danger | Red | `ירי רקטות וטילים`, `נשק לא קונבנציונלי`, `חדירת מחבלים`, `היכנסו מייד למרחב המוגן`, `היכנסו למרחב המוגן` |
-| Danger | Purple | `חדירת כלי טיס עוין` |
-| Caution | Yellow | `בדקות הקרובות צפויות להתקבל התרעות באזורך`; substring: `לשפר את המיקום למיגון המיטבי`, `יש לשהות בסמיכות למרחב המוגן` |
-| All-clear | Green | Substring: `האירוע הסתיים`, `ניתן לצאת` (excluding `להישאר בקרבתו`), `החשש הוסר`, `יכולים לצאת`, `אינם צריכים לשהות`, `סיום שהייה בסמיכות` |
+| All-clear | Green | Substring: `הסתיים`, `ניתן לצאת` (excluding `להישאר בקרבתו`), `החשש הוסר`, `יכולים לצאת`, `אינם צריכים לשהות`, `סיום שהייה בסמיכות`; exact: `עדכון` |
+| Caution | Yellow | Exact: `בדקות הקרובות צפויות להתקבל התרעות באזורך`, `יש לשהות בסמיכות למרחב המוגן`; substring: `לשפר את המיקום למיגון המיטבי`, `התקרבו למרחב מוגן`, `להישאר בקרבתו` |
+| Danger | Purple | Substring: `חדירת כלי טיס עוין` |
+| Danger | Brown | Substring: `חדירת מחבלים` |
+| Inherit | Red/purple/brown | Exact: `היכנסו מייד למרחב המוגן`, `היכנסו למרחב המוגן`; substring: `בזמן ההתגוננות העומד לרשותכם`. Keeps the location's current threat color, red if it has none |
+| Danger | Red | Substring: `ירי רקטות וטילים`; exact: `נשק לא קונבנציונלי` |
 | Normal | — | No alert |
 
-Unknown titles default to red and log a console warning.
+`classifyTitle` checks the rows in this order, so `<threat> - האירוע הסתיים` is green and `<threat> - היכנסו למרחב המוגן` takes the threat's color. Unknown titles default to red and log a console warning.
 
 ### State Transitions & Priority
 
-- **Priority**: `red > purple > yellow` — a lower-priority color cannot overwrite a higher one. Green (all-clear) always overrides any active state.
-- **Green fade**: After receiving an all-clear, the polygon fades out over `GREEN_FADE_MS` (60 seconds) then returns to normal.
+- **Priority**: `red > purple > brown > yellow` — a lower-priority color cannot overwrite a higher one. Green (all-clear) always overrides any active state.
+- **Green fade**: After receiving an all-clear, the polygon fades out over `GREEN_FADE_MS` (2 minutes) then returns to normal.
 - **Page load**: History API is fetched to reconstruct current state before polling begins.
 
 ## Map Rendering
@@ -195,9 +200,7 @@ Both produce the same `protomaps` basemap schema — the map code works identica
 
 ### Geocoding
 
-`web/cities_geo.json` maps ~1,430 Oref location names to `[lat, lng]`. Locations without coordinates are silently skipped.
-
-**Known gap**: Locations south of ~30.6°N (Eilat, Arava valley) are missing from the geocoding data.
+The main map needs no coordinates: alerts are matched to polygons by location name (`featureMap`). `web/oref_points.json` maps the 1,449 Oref location names to `[lat, lng]` and is loaded on demand (`ensureOrefPoints`) by the ellipse and prediction modes.
 
 ## UI
 
@@ -233,15 +236,15 @@ The original timeline fetched the extended history API (`/api/alarms-history`) o
 
 ## History Storage
 
-The Oref extended history API only exposes the latest ~3,000 entries (~1–2 hours during active days). To preserve the full record, alerts are ingested into R2 every 2 minutes (with multi-attempt per 15-minute window) and served by date.
+The relay exposes only the last 60 minutes of the archive (the retired endpoint exposed the latest ~3,000 entries). To preserve the full record, alerts are ingested into R2 every 2 minutes (with multi-attempt per 15-minute window) and served by date.
 
 ### Architecture
 
 ```text
   every 2 min (cron, multi-attempt per 15-min window)
-  [Ingestion Worker] ──fetch──> [proxy1 Worker] ──fetch──> [oref API]
-                                (placement: israelcentral,
-                                 different CF account)
+  [Ingestion Worker] ──fetch──> [relay /api2/alarms-history] ──fetch──> [oref /api/v1/AlertHistory]
+                                (residential Israeli IP,
+                                 Cloudflare Tunnel)
          │
          └──append──> [R2: oref-history]   (comma-per-line JSONL per day)
 
@@ -307,8 +310,8 @@ A Cloudflare Worker with a cron trigger every 2 minutes (`1/2 * * * *`, odd minu
 
 **Processing** (fetch attempts only):
 1. Check R2 marker — if exists, skip (already processed)
-2. Single `fetch()` to proxy1 Worker (`/api2/alarms-history`) — no in-process retries; cron cadence provides retries
-3. Strip BOM, parse JSON (~3,000 entries, ~50KB)
+2. Single `fetch()` to `${HISTORY_PROXY_URL}/api2/alarms-history` (the relay) — no in-process retries; cron cadence provides retries
+3. Strip BOM, parse JSON (the last 60 minutes)
 4. Filter to entries within the time window
 5. Map to 4 fields: `{ data, alertDate, category_desc, rid }`
 6. Sort by `alertDate`, group by R2 date key (events 23:xx → next day's file)
@@ -317,7 +320,9 @@ A Cloudflare Worker with a cron trigger every 2 minutes (`1/2 * * * *`, odd minu
 
 **Observability**: `[observability] enabled = true` in wrangler.toml persists logs to the Cloudflare dashboard. Console logs include timeslot, window boundaries, entry counts, R2 write details, marker status, and cleanup counts.
 
-**Error handling**: On fetch failure, the run exits silently — the next cron fires 2 minutes later. If all attempts fail, the alert-check sends a Pushover notification. R2 write failures and CPU limit crashes are **not** notified — check dashboard logs.
+**Error handling**: On fetch failure (any non-2xx, including the relay's 502 when Oref can't be reached), the run exits without writing a marker — the next cron fires 2 minutes later. If all attempts fail, the alert-check sends a Pushover notification, so an outage must last about 10 minutes to trigger it. R2 write failures and CPU limit crashes are **not** notified — check dashboard logs.
+
+**Silent-gap incident (2026-10/11)**: the old upstream hostname stopped resolving sometime between 2026-10-19 and 2026-11-08. The relay kept answering `200 []`, so every window was marked processed with 0 entries and no alert fired. The missing entries were backfilled on 2026-11-28. The relay now returns 502 on upstream failure; markers hold the entry count, so a run of `0` markers during known alerts is the tell-tale sign.
 
 ### Day-history API (`functions/api/day-history.js`)
 
@@ -332,36 +337,51 @@ Pages Function serving R2 data as JSON.
 
 ### Backfill script (`tools/backfill_history.py`)
 
-Python script for manually filling historical data. Fetches all ~1,450 cities from the Oref API (`mode=3`, month of data per city), deduplicates by `rid`, groups by date.
+Manual script that adds missing entries to R2 day files from Oref's archive (`www.oref.org.il/api/v1/AlertHistory`). Runs from a residential Israeli connection, with wrangler logged in and `CLOUDFLARE_ACCOUNT_ID` set.
 
 **Usage**:
 ```bash
-uv run tools/backfill_history.py            # WAR_START..yesterday, interactive
-uv run tools/backfill_history.py --today    # merge today first (no prompt), then interactive
+uv run tools/backfill_history.py --from 2026-10-19 --dry-run   # report only
+uv run tools/backfill_history.py --from 2026-10-19             # report, confirm, write
+uv run tools/backfill_history.py --from 2026-10-19 --to 2026-11-01 --yes
 ```
 
-**Interactive mode** (past dates): Downloads the existing R2 file for each date, compares `rid` sets, shows a diff summary, saves both versions to `tmp/backfill-compare/`, and prompts per date.
+- Fetches the archive for the whole range with date-range paging (200 per page, 1 s between requests), and groups it with `r2_date_key()` (hour ≥ 23 goes to the next day's file, as in ingestion).
+- Reads each R2 file directly with `wrangler r2 object get` (not `/api/day-history`, which may be cached), and prints a per-day table: entries in R2, in the archive, to add, and in R2 only.
+- **Add-only**: entries are matched by `rid`. Missing entries are added with exact seconds; existing entries are never changed or removed. Each file is saved to `backups/r2/` (git-ignored) before it is overwritten, as a rollback copy.
+- **Cron safety**: ingestion appends without checking `rid`s and writes with a plain read-then-put. Entries in windows the cron may still process (window ending at Q is done by Q+14 min) are left to it. Files it may still write are written only in a minute when no cron runs, after the cron has written the marker of its last window (or given up on it), right after a fresh read, and only if at least 20 s remain before the next cron run. If an upload still ends inside a cron minute, the script says to rerun it, which restores anything the cron wrote meanwhile.
+- **Rounded neighbors**: the old API rounded to the nearest minute, so an alert at 22:59:45 may be in the next day's file as 23:00:00. `rid`s are compared across all files read plus the day after the range, so such entries are not added twice.
+- Reruns are safe: entries already in R2 are skipped.
 
-**`--today` mode**: Merges backfill data with the existing R2 file for today (union by `rid`). Uses a **cron-aware cutoff** — only includes backfill entries before the last completed quarter-hour boundary (`:00`, `:15`, `:30`, `:45`, available 3 min after each) to avoid creating duplicates when the next cron run appends. Prints a timing summary with margin to next cron.
+### History audit (`tools/audit_history.py`)
 
-Both modes use `r2_date_key()` to group events — entries with `alertDate` hour ≥ 23 go to the next day's file, matching the ingestion worker's partitioning.
+Read-only comparison of R2 with the archive for a range of R2 days, matched by `rid`. It reports, per day, entries missing from R2, entries only in R2, duplicates, entries in the wrong day file, times off by more than 30 s, and city/title mismatches, and writes the details to `reports/` (git-ignored). Archive days are cached in `cache/oref-archive/` (git-ignored), so reruns don't fetch them again; a full run from 2026-02-28 fetches ~440k entries and takes about an hour the first time.
 
-### Why proxy1, not history-proxy
+```bash
+uv run tools/audit_history.py --from 2026-02-28            # report only
+uv run tools/audit_history.py --from 2026-02-28 --apply    # report, plan, confirm, rewrite
+```
 
-The ingestion worker was originally designed to fetch from a dedicated `history-proxy` worker on the same Cloudflare account. This failed with **Cloudflare error 1042** — workers on the same account cannot call each other via HTTP fetch.
+`--apply` rewrites each file in the range to match the archive: exact times, each entry in the file its exact time belongs to, missing entries added, entries the archive lacks kept. Files outside the range and files the cron may still write are not touched. Each file is re-read before it is written, skipped if it changed since the plan, and backed up to `backups/r2/` first. Entries that move to another day file are written in two phases: every file is written first with the original copies still in place, and those copies are dropped only from files whose destination writes succeeded, so a failed write never loses an entry.
 
-Additionally, **cron triggers do not obey worker placement** — the ingestion cron always runs from a non-Israeli colo, so it cannot call the Oref API directly (would get 403).
+The first audit (2026-11-28, 2026-02-28 to 2026-11-27) found no gaps besides the one backfilled that day: 21 missing entries (area-wide notices such as `ברחבי הארץ`, which the old city-by-city backfill never fetched), 1 entry only in R2, 56 entries in the next day's file because the old API rounded 22:59:3x to 23:00, and 98% of times rounded to the minute. The archive's `count` endpoint reports ~2% more than its listing returns on busy days; paging was verified to be complete (shifted page boundaries return the same set), and R2, built independently from the old API, agrees with the listing.
 
-The solution: the ingestion worker calls `proxy1.oref-proxy1.workers.dev` — a proxy worker on a **different** Cloudflare account with placement `region = "azure:israelcentral"`. Cross-account HTTP calls work fine, and the proxy1 worker runs from TLV when fetch-triggered.
+`--apply` then rewrote 119 files (exact seconds for 434,996 entries, 21 added, 56 moved). A rerun of the audit found every archive entry in R2, in the right day file, with its exact time; the one entry only in R2 was kept.
 
-The `history-proxy/` directory still exists in the repo but is not deployed via CI. It was useful for manual testing with its `X-Ingest-Key` auth.
+### Why ingestion goes through the relay
+
+**Cron triggers do not obey worker placement**: the ingestion cron always runs from a non-Israeli colo, so it could never call Oref directly. Since late 2026 CloudFront also blocks every Cloudflare egress IP, so no Worker can reach Oref at all. The ingestion worker therefore fetches from the relay (`HISTORY_PROXY_URL` in `ingestion/wrangler.toml`).
+
+History of earlier attempts:
+- A dedicated `history-proxy` worker on the same account failed with **Cloudflare error 1042**: workers on the same account cannot call each other via HTTP fetch. The `history-proxy/` directory is still in the repo but is not deployed.
+- The ingestion worker then called `proxy1`, a placement-pinned Worker on a **different** Cloudflare account. It has called the relay instead since 2026-08 (the deployed version from 2026-08-01 already does). `proxy1` could not work today: CloudFront blocks it.
 
 ### Design alternatives considered
 
 | Approach | Why rejected |
 |----------|-------------|
 | **history-proxy on same account** | Cloudflare error 1042 — same-account workers can't call each other |
-| **Ingestion calls Oref API directly** | Cron triggers ignore placement — runs from non-Israeli colo, gets 403 |
+| **Ingestion calls Oref API directly** | Cron triggers ignore placement (non-Israeli colo), and CloudFront blocks Cloudflare IPs anyway — 403 |
 | **Move ingestion to proxy1 account** | R2 bucket is on the Pages account; R2 bindings are per-account, can't cross |
 | **Chunk-based writes** (write each 15-min window as separate R2 object, merge at midnight) | Would eliminate the read+append+write CPU cost, but complicates serving for the current day — rejected in favor of upgrading to a paid plan |
 
@@ -372,9 +392,8 @@ The ingestion worker's read+append+write pattern means CPU usage grows throughou
 ## Deployment
 
 ```sh
-./web-dev                          # npx wrangler pages dev web/ — local dev server
-./deploy                           # npx wrangler pages deploy web/ — deploy static assets
-cd worker && npx wrangler deploy   # deploy API proxy Worker
+./web-dev                            # npx wrangler pages dev web/ — local dev server
+./deploy                             # npx wrangler pages deploy web/ — deploy static assets
 cd ingestion && npx wrangler deploy  # deploy ingestion Worker
 ```
 
@@ -383,17 +402,19 @@ GitHub Actions (`.github/workflows/deploy.yml`) deploys on push to `main`:
 | Job | What it deploys | Account |
 |-----|----------------|---------|
 | `deploy-pages` | Static assets + Pages Functions | Pages account |
-| `deploy-workers` | proxy1, proxy2, proxy3 Workers | Per-proxy accounts |
+| `deploy-workers` | proxy1, proxy2, proxy3 Workers (legacy, see below) | Per-proxy accounts |
 | `deploy-ingestion` | Ingestion cron Worker | Pages account |
 
-The Pages project serves static assets and Pages Functions (`/api/*`). The proxy Workers handle `/api2/*` via Workers routes on `oref-map.org`, serving as fallback for non-TLV users.
+The Pages project serves static assets and Pages Functions (`/api/*`). The proxy Workers (`worker/`) are still deployed by CI but carry no traffic: the Pages Functions redirect to the relay, and CloudFront blocks the Workers' egress IPs anyway.
+
+**The relay is not deployed by CI.** It runs as a long-lived Node process plus `cloudflared` on its host and is updated by hand: copy `oref-relay/index.js`, restart the service, then check `/status` (all three `updatedAt` values should be recent once `/api2/alarms-history` has been requested). The runbook is `oref-relay/SETUP.md`. Its host must have a residential Israeli IP (see [Access to Oref](#access-to-oref-geo-blocking-and-cloudfront)).
 
 ### Cloudflare accounts
 
 Multiple Cloudflare accounts are used to work around platform limitations:
 
-- **Pages account** — hosts the Pages project, Pages Functions, R2 bucket, and ingestion worker
-- **proxy1/proxy2/proxy3 accounts** — host the placement-pinned proxy Workers. Separate accounts avoid error 1042 and distribute request volume across free-plan limits
+- **Pages account** — hosts the Pages project, Pages Functions, R2 bucket, ingestion worker, and the relay's Cloudflare Tunnel
+- **proxy1/proxy2/proxy3 accounts** — host the legacy placement-pinned proxy Workers. Separate accounts avoided error 1042 and spread request volume across free-plan limits
 
 ### Secrets
 

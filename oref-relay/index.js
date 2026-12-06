@@ -19,15 +19,33 @@ const ALLOWED_ORIGINS = (process.env.CORS_ALLOWED_ORIGINS || DEFAULT_ALLOWED_ORI
 const OREF_HEADERS = {
   'Referer': 'https://www.oref.org.il/',
   'X-Requested-With': 'XMLHttpRequest',
+  // Oref's CloudFront WAF answers /api/v1/* with 403 unless the User-Agent looks like
+  // a full browser string (Node's default "node" and a bare "Mozilla/5.0" are both blocked).
+  'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
 };
 
 const ALERTS_URL   = 'https://www.oref.org.il/warningMessages/alert/Alerts.json';
 const HISTORY_URL  = 'https://www.oref.org.il/warningMessages/alert/History/AlertsHistory.json';
-const EXTENDED_URL = 'https://alerts-history.oref.org.il//Shared/Ajax/GetAlarmsHistory.aspx?lang=he&mode=1';
+// Replaces GetAlarmsHistory.aspx on alerts-history.oref.org.il, which no longer resolves.
+// Query: from=YYYY-MM-DD&to=YYYY-MM-DD (exclusive)&cities=; 200 entries per page, newest
+// first, paged with lastCreatedOn/lastTitle/lastCityName taken from lastRetrievedAlarm.
+const EXTENDED_URL = 'https://www.oref.org.il/api/v1/AlertHistory/heb';
 
 const LIVE_POLL_MS    = 1000;   // every 1s — mirrors production
 const HISTORY_POLL_MS = 10000;  // every 10s — mirrors production
 const EXTENDED_TTL_MS = 60000;  // cache extended history for 60s
+const EXTENDED_PAGE_SIZE   = 200;                // fixed by the API
+// Ingestion reads back to its window start, ~26 min before its last attempt. The cutoff is
+// set from the relay's clock, so 60 min leaves ~30 min of slack for a late cron run. The
+// busiest hour of the 2026 war had ~5,400 entries (28 pages); the page cap is only a safety stop.
+const EXTENDED_LOOKBACK_MS = 60 * 60 * 1000;
+const EXTENDED_MAX_PAGES   = 50;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const OREF_TIMEOUT_MS = 10000;  // per request, so a hung fetch can't stall a poll loop
+// Live data older than this is answered with 503 instead of the last good body, so the map
+// shows a connection problem rather than silently freezing. Polls run every 1 s / 10 s.
+const ALERTS_MAX_AGE_MS  = 15000;
+const HISTORY_MAX_AGE_MS = 60000;
 
 // --- Debug mode: load interesting-map.json ---
 
@@ -142,7 +160,7 @@ function appendErrorLog(entry) {
 }
 
 async function fetchOref(url) {
-  const resp = await fetch(url, { headers: OREF_HEADERS });
+  const resp = await fetch(url, { headers: OREF_HEADERS, signal: AbortSignal.timeout(OREF_TIMEOUT_MS) });
   if (!resp.ok) {
     const err = new Error(`HTTP ${resp.status} from ${url}`);
     err.code = String(resp.status);
@@ -202,12 +220,69 @@ async function pollHistory() {
   return historyInFlight;
 }
 
+// --- Extended history (new /api/v1/AlertHistory, served in the old GetAlarmsHistory shape) ---
+
+function israelTimeStr(ms) {
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Jerusalem',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).format(new Date(ms)).replace(' ', 'T');
+}
+
+// The ingestion worker reads data, alertDate, category_desc and rid. The new API truncates
+// `dateTime` to the minute and carries the exact seconds in `time`; alertDate keeps them.
+function toLegacyEntry(item) {
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(item.dateTime) || !/^\d{2}:\d{2}:\d{2}$/.test(item.time)) {
+    throw new Error(`unexpected dateTime/time "${item.dateTime}"/"${item.time}" for rid ${item.rid}`);
+  }
+  return {
+    data: item.data,
+    alertDate: `${item.dateTime.slice(0, 10)}T${item.time}`,
+    category: item.category,
+    category_desc: item.category_Desc,
+    rid: item.rid,
+  };
+}
+
+async function fetchExtendedEntries() {
+  const now = Date.now();
+  const cutoff = israelTimeStr(now - EXTENDED_LOOKBACK_MS);
+  const params = new URLSearchParams({
+    from: cutoff.slice(0, 10),
+    to: israelTimeStr(now + DAY_MS).slice(0, 10),
+    cities: '',
+  });
+  const byRid = new Map();
+
+  for (let page = 1; ; page++) {
+    const parsed = JSON.parse(await fetchOref(`${EXTENDED_URL}?${params}`));
+    if (!Array.isArray(parsed.alarmsGroupedByDate)) {
+      throw new Error('unexpected AlertHistory payload: no alarmsGroupedByDate array');
+    }
+    const items = parsed.alarmsGroupedByDate.flatMap(group => group.value);
+    for (const item of items) byRid.set(item.rid, toLegacyEntry(item));
+
+    const last = parsed.lastRetrievedAlarm;
+    if (items.length < EXTENDED_PAGE_SIZE || !last || toLegacyEntry(last).alertDate < cutoff) break;
+    if (page === EXTENDED_MAX_PAGES) {
+      // A partial list would let ingestion mark a window done with entries missing.
+      throw new Error(`stopped at ${page} pages before reaching ${cutoff}`);
+    }
+    params.set('lastCreatedOn', last.dateTime);
+    params.set('lastTitle', last.category_Desc);
+    params.set('lastCityName', last.data);
+  }
+
+  return [...byRid.values()].sort((a, b) => b.alertDate.localeCompare(a.alertDate));
+}
+
 let extendedInFlight = null;
 
 async function fetchExtended() {
   if (extendedInFlight) return extendedInFlight;
-  extendedInFlight = fetchOref(EXTENDED_URL).then(body => {
-    cache.extended.body = body;
+  extendedInFlight = fetchExtendedEntries().then(entries => {
+    cache.extended.body = JSON.stringify(entries);
     cache.extended.fetchedAt = Date.now();
     cache.extended.updatedAt = Date.now();
   }).finally(() => {
@@ -260,17 +335,20 @@ setInterval(() => {
   appendFile(USAGE_LOG, line).catch(err => console.error('[usage] log error:', err.message));
 }, 2000);
 
-app.get(['/api/alerts', '/api2/alerts'], (req, res) => {
+function sendLive(res, entry, maxAgeMs) {
+  const age = entry.updatedAt ? Date.now() - entry.updatedAt : null;
+  if (!DEBUG && (age === null || age > maxAgeMs)) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(503).json({ error: 'stale', ageMs: age });
+  }
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 's-maxage=1, max-age=2');
-  res.send(cache.alerts.body);
-});
+  res.send(entry.body);
+}
 
-app.get(['/api/history', '/api2/history'], (req, res) => {
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 's-maxage=1, max-age=2');
-  res.send(cache.history.body);
-});
+app.get(['/api/alerts', '/api2/alerts'], (req, res) => sendLive(res, cache.alerts, ALERTS_MAX_AGE_MS));
+
+app.get(['/api/history', '/api2/history'], (req, res) => sendLive(res, cache.history, HISTORY_MAX_AGE_MS));
 
 app.get(['/api/alarms-history', '/api2/alarms-history'], async (req, res) => {
   const age = cache.extended.fetchedAt ? Date.now() - cache.extended.fetchedAt : Infinity;
@@ -279,7 +357,9 @@ app.get(['/api/alarms-history', '/api2/alarms-history'], async (req, res) => {
       await fetchExtended();
     } catch (err) {
       logError('[alarms-history] fetch error:', err);
-      // Return stale data if available, empty array otherwise
+      // Fail loudly: a 200 with stale or empty data made the ingestion worker record
+      // empty windows, so a dead upstream went unnoticed for weeks.
+      return res.status(502).json({ error: 'extended history fetch failed' });
     }
   }
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
